@@ -80,7 +80,7 @@ class Config:
     LAST_ENTRY = dtime(10, 30)    # no new entries after this
 
     # ---- risk -------------------------------------------------------------
-    EQUITY = 25_000.00
+    EQUITY = 2_000.00             # starting balance available to trade
     RISK_PCT = 0.0075             # 0.75% of equity per trade
     MAX_TRADES_PER_DAY = 3
     MAX_DAILY_LOSS_R = -2.0       # kill switch
