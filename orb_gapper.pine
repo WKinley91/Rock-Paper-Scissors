@@ -213,7 +213,10 @@ canEnter = priceOK and gapOK and inEntryWin and orComplete and brokeOut
 // table at the top right only ever showed the chart's final bar, which says
 // nothing about a 09:35 decision. Read this instead.
 // -----------------------------------------------------------------------------
-if orComplete and brokeOut and not diagShown
+// Labels the first breakout of the day, AND the bar that actually enters when
+// that is a later one -- otherwise a 09:35 rejection hides the numbers behind a
+// 10:10 fill, which is exactly the case you cannot diagnose from a trade marker.
+if orComplete and brokeOut and (not diagShown or canEnter)
     diagShown := true
     why = ""
     why := why + (priceOK    ? "" : "price ")
