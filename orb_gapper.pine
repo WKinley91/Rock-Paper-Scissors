@@ -35,7 +35,8 @@ strategy("ORB Gapper",
      // ticks, while the bot models a PERCENTAGE of share price. 2 ticks is
      // about right at $3 and badly under-models at $20. Raise it when testing
      // the top of the price range.
-     slippage             = 2)
+     slippage             = 2,
+     max_labels_count     = 500)
 
 // ---------------------------------------------------------------- universe --
 grpU = "Universe"
@@ -77,7 +78,22 @@ slipSafety = input.float(0.5,  "Trade only within this x of break-even",
 // =============================================================================
 // SESSION TRACKING
 // =============================================================================
-isNewDay   = ta.change(time("1D")) != 0
+// The opening range MUST be built from regular hours only. With extended hours
+// enabled on the chart, ta.change(time("1D")) fires on the 04:00 premarket bar:
+// dayOpen becomes the premarket open, the "opening range" becomes a premarket
+// range, and gapPct gets measured from 04:00 -- normally far below the 09:30
+// gap, so gapOK reads false and the whole day silently never trades.
+rthSess = input.session("0930-1600", "Regular session", group=grpU)
+inRTH   = not na(time(timeframe.period, rthSess))
+
+// Prior DAILY close, not the previous bar's close: close[1] is the 09:25
+// premarket bar when extended hours are on. lookahead is safe here because a
+// completed prior daily bar contains no future information.
+prevClose = request.security(syminfo.tickerid, "1D", close[1],
+     lookahead = barmerge.lookahead_on)
+
+// first regular-hours bar of the day, whether or not premarket is displayed
+isNewDay   = inRTH and (ta.change(time("1D")) != 0 or not inRTH[1])
 barMinutes = timeframe.in_seconds() / 60
 orBars     = math.max(1, math.round(orMinutes / barMinutes))
 
@@ -88,24 +104,29 @@ var float prevDayClose = na
 var float dayOpen     = na
 var int   tradesToday = 0
 var bool  triedToday  = false
+var bool  diagShown   = false
 
 if isNewDay
-    prevDayClose := nz(close[1], close)
+    prevDayClose := prevClose
     dayOpen      := open
     barsToday    := 0
     orHigh       := na
     orLow        := na
     tradesToday  := 0
     triedToday   := false
+    diagShown    := false
 
-barsToday := barsToday + 1
+// Count regular-hours bars only, so orBars means what it says and a premarket
+// bar cannot be mistaken for part of the opening range.
+if inRTH
+    barsToday := barsToday + 1
 
-// build the opening range
-if barsToday <= orBars
-    orHigh := na(orHigh) ? high : math.max(orHigh, high)
-    orLow  := na(orLow)  ? low  : math.min(orLow,  low)
+    // build the opening range
+    if barsToday <= orBars
+        orHigh := na(orHigh) ? high : math.max(orHigh, high)
+        orLow  := na(orLow)  ? low  : math.min(orLow,  low)
 
-orComplete = barsToday > orBars and not na(orHigh) and not na(orLow)
+orComplete = inRTH and barsToday > orBars and not na(orHigh) and not na(orLow)
 
 // =============================================================================
 // FILTERS
@@ -124,7 +145,14 @@ inHoldWin  = not na(time(timeframe.period, timeStop))
 // inflates the median it is being compared against and makes the filter
 // stricter than the bot's.
 volMedian = ta.median(volume, volMedLen)[1]
-volOK     = volume >= volume[1] * volMultPr and volume >= volMedian * volMultMed
+
+// The bot skips the median test entirely until it has >=3 prior bars from TODAY
+// (orb_bot.py:302). ta.median has no such notion -- it quietly reaches back into
+// the previous session for a baseline the bot never uses, which blocks the 09:35
+// and 09:40 breakouts that are the most common ORB triggers of all.
+volMedReady = barsToday - 1 >= 3
+volOK = volume >= volume[1] * volMultPr
+         and (not volMedReady or volume >= volMedian * volMultMed)
 
 brokeOut  = orComplete and close > orHigh
 extension = orComplete ? (close - orHigh) / orHigh * 100.0 : 0.0
@@ -178,6 +206,45 @@ canEnter = priceOK and gapOK and inEntryWin and orComplete and brokeOut
            and volOK and notChasing and slipOK and stopValid and qty > 0
            and tradesToday < maxTrades and strategy.position_size == 0
            and not triedToday and not pendingEntry
+
+// -----------------------------------------------------------------------------
+// WHY DIDN'T IT FIRE?
+// Labels the FIRST breakout of each day with every gate that rejected it. The
+// table at the top right only ever showed the chart's final bar, which says
+// nothing about a 09:35 decision. Read this instead.
+// -----------------------------------------------------------------------------
+if orComplete and brokeOut and not diagShown
+    diagShown := true
+    why = ""
+    why := why + (priceOK    ? "" : "price ")
+    why := why + (gapOK      ? "" : "gap ")
+    why := why + (inEntryWin ? "" : "entry-window ")
+    why := why + (volOK      ? "" : "volume ")
+    why := why + (notChasing ? "" : "chase ")
+    why := why + (slipOK     ? "" : "cost ")
+    why := why + (stopValid  ? "" : "stop% ")
+    why := why + (qty > 0    ? "" : "qty ")
+    why := why + (triedToday ? "already-traded " : "")
+    txt = why == "" ? "ENTERED" : "BLOCKED: " + why
+    txt := txt + "\ngap " + str.tostring(gapPct, "#.#") + "% (min "
+    txt := txt + str.tostring(minGapPct, "#.#") + "%)"
+    txt := txt + "\nOR " + str.tostring(orLow, "#.##") + "-"
+    txt := txt + str.tostring(orHigh, "#.##") + "  width "
+    txt := txt + str.tostring((orHigh - orLow) / orHigh * 100.0, "#.#") + "% of px"
+    txt := txt + "\nstop " + str.tostring(stopPctOfPx, "#.#") + "% (max "
+    txt := txt + str.tostring(maxStopPct, "#.#") + "%)"
+    txt := txt + "\nchase " + str.tostring(extension, "#.#") + "% (max "
+    txt := txt + str.tostring(maxChase, "#.#") + "%)"
+    txt := txt + "\nvol " + str.tostring(volume / nz(volume[1], 1), "#.##")
+    txt := txt + "x prior, " + str.tostring(volume / nz(volMedian, 1), "#.##")
+    txt := txt + "x median" + (volMedReady ? "" : " (n/a yet)")
+    txt := txt + "\nqty " + str.tostring(qty)
+    label.new(bar_index, low, txt,
+         style     = label.style_label_up,
+         color     = why == "" ? color.new(color.green, 20) : color.new(color.red, 25),
+         textcolor = color.white,
+         size      = size.small,
+         textalign = text.align_left)
 
 if canEnter
     plannedStop  := stopPx
