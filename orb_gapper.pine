@@ -1,0 +1,223 @@
+//@version=6
+// =============================================================================
+// ORB GAPPER — mirror of orb_bot.py
+// =============================================================================
+// Parameters match the Python bot's CONFIG block. If you change one here,
+// change it there too, or your backtest is testing a different machine than
+// the one that will trade.
+//
+// READ THIS BEFORE TRUSTING ANY RESULT
+//
+// TradingView backtests ONE symbol at a time. Your strategy is not one symbol —
+// it is "whatever gapped today." You cannot reconstruct that universe from a
+// chart. If you point this at tickers you already know made big moves, you have
+// baked hindsight into the result and it will look far better than reality.
+//
+// So this script validates your ENTRY AND EXIT MECHANICS. It does NOT validate
+// your universe selection, which is roughly half the strategy. Treat a good
+// result as "the trigger logic is sound," never as "the strategy is profitable."
+//
+// To reduce the bias: build your symbol list from a historical gap scan, not
+// from memory, and include the names that gapped and FAILED.
+// =============================================================================
+
+strategy("ORB Gapper",
+     overlay              = true,
+     initial_capital      = 25000,
+     default_qty_type     = strategy.fixed,
+     currency             = currency.USD,
+     pyramiding           = 0,
+     calc_on_every_tick   = false,
+     process_orders_on_close = true,
+     commission_type      = strategy.commission.cash_per_order,
+     commission_value     = 0.0)
+
+// ---------------------------------------------------------------- universe --
+grpU = "Universe"
+minPrice   = input.float(2.0,   "Min share price",        group=grpU, step=0.5)
+maxPrice   = input.float(20.0,  "Max share price",        group=grpU, step=0.5)
+minGapPct  = input.float(10.0,  "Min gap % vs prior close", group=grpU, step=0.5)
+
+// ------------------------------------------------------------------- entry --
+grpE = "Entry"
+orMinutes  = input.int(5,    "Opening range (minutes)",     group=grpE, minval=1)
+volMultPr  = input.float(1.0, "Volume x prior bar",         group=grpE, step=0.05)
+volMultMed = input.float(1.2, "Volume x local median",      group=grpE, step=0.05)
+volMedLen  = input.int(5,    "Local volume window (bars)",  group=grpE, minval=3)
+maxChase   = input.float(4.0, "Max chase % above level",    group=grpE, step=0.5)
+lastEntry  = input.session("0930-1030", "Entry window",     group=grpE)
+
+// -------------------------------------------------------------------- risk --
+grpR = "Risk"
+riskPct    = input.float(0.75, "Risk per trade (% equity)", group=grpR, step=0.05)
+maxStopPct = input.float(10.0, "Max stop (% of price)",     group=grpR, step=0.5)
+maxPosPct  = input.float(25.0, "Max position (% equity)",   group=grpR, step=1.0)
+maxTrades  = input.int(3,      "Max trades per day",        group=grpR, minval=1)
+
+// -------------------------------------------------------------------- exit --
+grpX = "Exit"
+targetR    = input.float(2.0,  "First target (R)",          group=grpX, step=0.25)
+partialPct = input.float(50.0, "Partial at target (%)",     group=grpX, step=5)
+trailAfter = input.bool(true,  "Trail runner by 1R",        group=grpX)
+timeStop   = input.session("0930-1230", "Hold window",      group=grpX)
+
+// ------------------------------------------------------------------- costs --
+grpC = "Costs"
+slipPct    = input.float(0.75, "Slippage per side (% price)", group=grpC, step=0.05)
+
+// =============================================================================
+// SESSION TRACKING
+// =============================================================================
+isNewDay   = ta.change(time("1D")) != 0
+barMinutes = timeframe.in_seconds() / 60
+orBars     = math.max(1, math.round(orMinutes / barMinutes))
+
+var int   barsToday   = 0
+var float orHigh      = na
+var float orLow       = na
+var float prevDayClose = na
+var float dayOpen     = na
+var int   tradesToday = 0
+var bool  triedToday  = false
+
+if isNewDay
+    prevDayClose := nz(close[1], close)
+    dayOpen      := open
+    barsToday    := 0
+    orHigh       := na
+    orLow        := na
+    tradesToday  := 0
+    triedToday   := false
+
+barsToday += 1
+
+// build the opening range
+if barsToday <= orBars
+    orHigh := na(orHigh) ? high : math.max(orHigh, high)
+    orLow  := na(orLow)  ? low  : math.min(orLow,  low)
+
+orComplete = barsToday > orBars and not na(orHigh) and not na(orLow)
+
+// =============================================================================
+// FILTERS
+// =============================================================================
+gapPct    = na(prevDayClose) or prevDayClose <= 0 ? 0.0
+             : (dayOpen - prevDayClose) / prevDayClose * 100.0
+
+priceOK   = dayOpen >= minPrice and dayOpen <= maxPrice
+gapOK     = gapPct >= minGapPct
+
+inEntryWin = not na(time(timeframe.period, lastEntry))
+inHoldWin  = not na(time(timeframe.period, timeStop))
+
+volMedian = ta.median(volume, volMedLen)
+volOK     = volume >= volume[1] * volMultPr and volume >= volMedian * volMultMed
+
+brokeOut  = orComplete and close > orHigh
+extension = orComplete ? (close - orHigh) / orHigh * 100.0 : 0.0
+notChasing = extension <= maxChase
+
+// =============================================================================
+// SIZING
+// =============================================================================
+slipAbs   = close * slipPct / 100.0
+entryPx   = orHigh + slipAbs
+stopPx    = orLow
+riskShare = entryPx - stopPx
+stopPctOfPx = riskShare / entryPx * 100.0
+
+stopValid = riskShare > 0.01 and stopPctOfPx <= maxStopPct
+
+riskDollars = strategy.equity * riskPct / 100.0
+qtyByRisk   = riskShare > 0 ? math.floor(riskDollars / riskShare) : 0
+qtyByNotion = math.floor(strategy.equity * maxPosPct / 100.0 / entryPx)
+qty         = math.max(0, math.min(qtyByRisk, qtyByNotion))
+
+// =============================================================================
+// ENTRY
+// =============================================================================
+canEnter = priceOK and gapOK and inEntryWin and orComplete and brokeOut
+           and volOK and notChasing and stopValid and qty > 0
+           and tradesToday < maxTrades and strategy.position_size == 0
+           and not triedToday
+
+var float entryPrice = na
+var float stopPrice  = na
+var float targetPrice = na
+var float rUnit      = na
+var bool  partialOut = false
+var float hwm        = na
+
+if canEnter
+    entryPrice  := entryPx
+    stopPrice   := stopPx
+    rUnit       := riskShare
+    targetPrice := entryPx + targetR * riskShare
+    partialOut  := false
+    hwm         := entryPx
+    tradesToday += 1
+    triedToday  := true
+    strategy.entry("ORB", strategy.long, qty=qty)
+
+// =============================================================================
+// MANAGEMENT
+// =============================================================================
+if strategy.position_size > 0
+    hwm := math.max(nz(hwm, high), high)
+
+    // partial at first target, then stop to breakeven
+    if not partialOut and high >= targetPrice
+        partialOut := true
+        strategy.close("ORB", qty_percent=partialPct, comment="Target")
+        stopPrice := math.max(stopPrice, entryPrice)
+
+    // trail the runner by 1R
+    if partialOut and trailAfter
+        stopPrice := math.max(stopPrice, hwm - rUnit)
+
+    // hard exit at the end of the hold window
+    if not inHoldWin
+        strategy.close("ORB", comment="Time stop")
+    else
+        strategy.exit("ORB-x", from_entry="ORB", stop=stopPrice)
+
+if strategy.position_size == 0
+    partialOut := false
+    hwm := na
+
+// =============================================================================
+// PLOTS
+// =============================================================================
+plot(orComplete ? orHigh : na, "OR High", color.new(color.teal, 0),
+     style=plot.style_linebr, linewidth=2)
+plot(orComplete ? orLow : na,  "OR Low",  color.new(color.maroon, 0),
+     style=plot.style_linebr, linewidth=2)
+plot(strategy.position_size > 0 ? stopPrice : na, "Stop",
+     color.new(color.red, 0), style=plot.style_linebr)
+plot(strategy.position_size > 0 and not partialOut ? targetPrice : na, "Target",
+     color.new(color.green, 0), style=plot.style_linebr)
+
+bgcolor(barsToday <= orBars ? color.new(color.blue, 92) : na, title="OR window")
+
+// on-chart diagnostics — tells you WHY a day produced no trade
+var table diag = table.new(position.top_right, 2, 6,
+     bgcolor=color.new(color.black, 80), border_width=1)
+if barstate.islast
+    table.cell(diag, 0, 0, "gap %",     text_color=color.gray, text_size=size.tiny)
+    table.cell(diag, 1, 0, str.tostring(gapPct, "#.#"),
+         text_color=gapOK ? color.lime : color.red, text_size=size.tiny)
+    table.cell(diag, 0, 1, "price ok",  text_color=color.gray, text_size=size.tiny)
+    table.cell(diag, 1, 1, priceOK ? "yes" : "no",
+         text_color=priceOK ? color.lime : color.red, text_size=size.tiny)
+    table.cell(diag, 0, 2, "stop % px", text_color=color.gray, text_size=size.tiny)
+    table.cell(diag, 1, 2, str.tostring(stopPctOfPx, "#.#"),
+         text_color=stopValid ? color.lime : color.red, text_size=size.tiny)
+    table.cell(diag, 0, 3, "trades",    text_color=color.gray, text_size=size.tiny)
+    table.cell(diag, 1, 3, str.tostring(tradesToday),
+         text_color=color.white, text_size=size.tiny)
+    table.cell(diag, 0, 4, "OR bars",   text_color=color.gray, text_size=size.tiny)
+    table.cell(diag, 1, 4, str.tostring(orBars),
+         text_color=color.white, text_size=size.tiny)
+    table.cell(diag, 0, 5, "chart TF",  text_color=color.gray, text_size=size.tiny)
+    table.cell(diag, 1, 5, timeframe.period,
+         text_color=barMinutes == 5 ? color.lime : color.orange, text_size=size.tiny)
