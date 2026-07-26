@@ -23,7 +23,7 @@
 
 strategy("ORB Gapper",
      overlay              = true,
-     initial_capital      = 25000,
+     initial_capital      = 2000,
      default_qty_type     = strategy.fixed,
      currency             = currency.USD,
      pyramiding           = 0,
@@ -89,7 +89,7 @@ if isNewDay
     tradesToday  := 0
     triedToday   := false
 
-barsToday += 1
+barsToday := barsToday + 1
 
 // build the opening range
 if barsToday <= orBars
@@ -155,7 +155,7 @@ if canEnter
     targetPrice := entryPx + targetR * riskShare
     partialOut  := false
     hwm         := entryPx
-    tradesToday += 1
+    tradesToday := tradesToday + 1
     triedToday  := true
     strategy.entry("ORB", strategy.long, qty=qty)
 
