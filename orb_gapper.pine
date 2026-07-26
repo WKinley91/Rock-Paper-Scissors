@@ -30,7 +30,12 @@ strategy("ORB Gapper",
      calc_on_every_tick   = false,
      process_orders_on_close = true,
      commission_type      = strategy.commission.cash_per_order,
-     commission_value     = 0.0)
+     commission_value     = 0.0,
+     // Crude, and deliberately so: Pine's slippage is a constant number of
+     // ticks, while the bot models a PERCENTAGE of share price. 2 ticks is
+     // about right at $3 and badly under-models at $20. Raise it when testing
+     // the top of the price range.
+     slippage             = 2)
 
 // ---------------------------------------------------------------- universe --
 grpU = "Universe"
@@ -64,6 +69,10 @@ timeStop   = input.session("0930-1230", "Hold window",      group=grpX)
 // ------------------------------------------------------------------- costs --
 grpC = "Costs"
 slipPct    = input.float(0.75, "Slippage per side (% price)", group=grpC, step=0.05)
+slipFloor  = input.float(0.01, "Slippage floor ($/share)",    group=grpC, step=0.01)
+beSlipPct  = input.float(1.5,  "Break-even slippage (% price)", group=grpC, step=0.05)
+slipSafety = input.float(0.5,  "Trade only within this x of break-even",
+     group=grpC, step=0.05)
 
 // =============================================================================
 // SESSION TRACKING
@@ -110,7 +119,11 @@ gapOK     = gapPct >= minGapPct
 inEntryWin = not na(time(timeframe.period, lastEntry))
 inHoldWin  = not na(time(timeframe.period, timeStop))
 
-volMedian = ta.median(volume, volMedLen)
+// Median of the volMedLen bars BEFORE this one. The bot's window excludes the
+// current bar (orb_bot.py:301); including a breakout bar's own volume surge
+// inflates the median it is being compared against and makes the filter
+// stricter than the bot's.
+volMedian = ta.median(volume, volMedLen)[1]
 volOK     = volume >= volume[1] * volMultPr and volume >= volMedian * volMultMed
 
 brokeOut  = orComplete and close > orHigh
@@ -120,13 +133,26 @@ notChasing = extension <= maxChase
 // =============================================================================
 // SIZING
 // =============================================================================
-slipAbs   = close * slipPct / 100.0
+// Modeled off the OR high with the same $0.01 floor as est_slippage()
+// (orb_bot.py:228). The original used `close`, which is a different number on
+// any bar that closed above the level -- i.e. every breakout bar.
+slipAbs   = math.max(slipFloor, orHigh * slipPct / 100.0)
 entryPx   = orHigh + slipAbs
 stopPx    = orLow
 riskShare = entryPx - stopPx
 stopPctOfPx = riskShare / entryPx * 100.0
 
 stopValid = riskShare > 0.01 and stopPctOfPx <= maxStopPct
+
+// Cost gate, ported from slippage_ok() (orb_bot.py:237). Heads up: with the
+// default config this can never reject -- SLIPPAGE_PCT (0.75%) is exactly
+// BREAKEVEN_SLIP_PCT * SLIP_SAFETY (1.5% x 0.5), so slip == budget and the
+// test is `>`. It is here for parity and so it starts working if you tighten
+// slipSafety. The bot's live bid/ask term has no chart equivalent and is
+// omitted; at MAX_SPREAD_PCT it could not have changed the outcome either.
+slipEst    = math.max(slipFloor, close * slipPct / 100.0)
+slipBudget = close * beSlipPct / 100.0 * slipSafety
+slipOK     = slipEst <= slipBudget
 
 riskDollars = strategy.equity * riskPct / 100.0
 qtyByRisk   = riskShare > 0 ? math.floor(riskDollars / riskShare) : 0
@@ -136,37 +162,68 @@ qty         = math.max(0, math.min(qtyByRisk, qtyByNotion))
 // =============================================================================
 // ENTRY
 // =============================================================================
-canEnter = priceOK and gapOK and inEntryWin and orComplete and brokeOut
-           and volOK and notChasing and stopValid and qty > 0
-           and tradesToday < maxTrades and strategy.position_size == 0
-           and not triedToday
-
-var float entryPrice = na
-var float stopPrice  = na
+var float entryPrice  = na
+var float stopPrice   = na
 var float targetPrice = na
-var float rUnit      = na
-var bool  partialOut = false
-var float hwm        = na
+var float rUnit       = na
+var float plannedStop = na
+var bool  partialOut  = false
+var bool  pendingEntry = false
+var float hwm         = na
+
+// tradesToday < maxTrades is inert: triedToday already caps a single symbol at
+// one entry per day, which is what a Python Candidate does (its state machine
+// ends at DONE). maxTrades exists in the bot to bound the whole watchlist.
+canEnter = priceOK and gapOK and inEntryWin and orComplete and brokeOut
+           and volOK and notChasing and slipOK and stopValid and qty > 0
+           and tradesToday < maxTrades and strategy.position_size == 0
+           and not triedToday and not pendingEntry
 
 if canEnter
-    entryPrice  := entryPx
-    stopPrice   := stopPx
-    rUnit       := riskShare
-    targetPrice := entryPx + targetR * riskShare
-    partialOut  := false
-    hwm         := entryPx
-    tradesToday := tradesToday + 1
-    triedToday  := true
-    strategy.entry("ORB", strategy.long, qty=qty)
+    plannedStop  := stopPx
+    partialOut   := false
+    pendingEntry := true
+    tradesToday  := tradesToday + 1
+    triedToday   := true
+    // A STOP order at the modeled level, not a market order. The bot submits a
+    // STOP_LIMIT at `entry` once the breakout bar has closed (SchwabBroker
+    // .submit_bracket), so the emulator's fill is the honest analogue. The
+    // original used a plain market order, which with process_orders_on_close
+    // filled at the signal bar's CLOSE -- up to maxChase% worse than entryPx,
+    // while every R figure was still computed from entryPx.
+    strategy.entry("ORB", strategy.long, qty=qty, stop=entryPx)
+
+// The bot's entry order is DAY duration. If it never triggered, drop it rather
+// than letting it sit live into the afternoon.
+if pendingEntry and not inEntryWin and strategy.position_size == 0
+    strategy.cancel("ORB")
+    pendingEntry := false
 
 // =============================================================================
 // MANAGEMENT
 // =============================================================================
 if strategy.position_size > 0
+    // Anchor every R figure to the ACTUAL fill, captured on the first bar in
+    // the position. Deriving them from the pre-trade estimate understated risk,
+    // pulled the target in below a true 2R, and put "breakeven" at a price that
+    // was never paid -- so the breakeven stop booked a small loss.
+    if pendingEntry
+        pendingEntry := false
+        entryPrice   := strategy.position_avg_price
+        stopPrice    := plannedStop
+        rUnit        := strategy.position_avg_price - plannedStop
+        targetPrice  := strategy.position_avg_price
+                         + targetR * (strategy.position_avg_price - plannedStop)
+        hwm          := strategy.position_avg_price
+
     hwm := math.max(nz(hwm, high), high)
 
+    // Stop wins on a bar that touches both. The bot assumes the worst intrabar
+    // sequence and checks the stop before the target (orb_bot.py:657).
+    hitStop = low <= stopPrice
+
     // partial at first target, then stop to breakeven
-    if not partialOut and high >= targetPrice
+    if not partialOut and high >= targetPrice and not hitStop
         partialOut := true
         strategy.close("ORB", qty_percent=partialPct, comment="Target")
         stopPrice := math.max(stopPrice, entryPrice)
@@ -181,7 +238,7 @@ if strategy.position_size > 0
     else
         strategy.exit("ORB-x", from_entry="ORB", stop=stopPrice)
 
-if strategy.position_size == 0
+if strategy.position_size == 0 and not pendingEntry
     partialOut := false
     hwm := na
 
@@ -200,7 +257,7 @@ plot(strategy.position_size > 0 and not partialOut ? targetPrice : na, "Target",
 bgcolor(barsToday <= orBars ? color.new(color.blue, 92) : na, title="OR window")
 
 // on-chart diagnostics — tells you WHY a day produced no trade
-var table diag = table.new(position.top_right, 2, 6,
+var table diag = table.new(position.top_right, 2, 7,
      bgcolor=color.new(color.black, 80), border_width=1)
 if barstate.islast
     table.cell(diag, 0, 0, "gap %",     text_color=color.gray, text_size=size.tiny)
@@ -215,9 +272,12 @@ if barstate.islast
     table.cell(diag, 0, 3, "trades",    text_color=color.gray, text_size=size.tiny)
     table.cell(diag, 1, 3, str.tostring(tradesToday),
          text_color=color.white, text_size=size.tiny)
-    table.cell(diag, 0, 4, "OR bars",   text_color=color.gray, text_size=size.tiny)
-    table.cell(diag, 1, 4, str.tostring(orBars),
+    table.cell(diag, 0, 4, "cost gate", text_color=color.gray, text_size=size.tiny)
+    table.cell(diag, 1, 4, slipOK ? "ok" : "over budget",
+         text_color=slipOK ? color.lime : color.red, text_size=size.tiny)
+    table.cell(diag, 0, 5, "OR bars",   text_color=color.gray, text_size=size.tiny)
+    table.cell(diag, 1, 5, str.tostring(orBars, "#"),
          text_color=color.white, text_size=size.tiny)
-    table.cell(diag, 0, 5, "chart TF",  text_color=color.gray, text_size=size.tiny)
-    table.cell(diag, 1, 5, timeframe.period,
+    table.cell(diag, 0, 6, "chart TF",  text_color=color.gray, text_size=size.tiny)
+    table.cell(diag, 1, 6, timeframe.period,
          text_color=barMinutes == 5 ? color.lime : color.orange, text_size=size.tiny)
